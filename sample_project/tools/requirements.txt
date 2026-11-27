@@ -1,0 +1,6 @@
+opencv-python>=4.8.0
+cv2-enumerate-cameras>=1.1.0
+pyserial>=3.5
+pyusb>=1.2.1
+libusb-package>=1.0.26
+

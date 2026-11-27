@@ -1,0 +1,18 @@
+menu "Coffee UI"
+
+    config UI_DRAW_BUF_LINES
+        int "LVGL draw buffer height (lines)"
+        range 10 120
+        default 40
+        help
+            Partial redraw height. The QSPI bus max transfer is sized from this.
+
+    config UI_DOUBLE_BUFFER
+        bool "LVGL double buffer"
+        default y
+
+    config UI_SWAP_BYTES
+        bool "Swap RGB565 bytes before sending to the panel"
+        default y
+
+endmenu
