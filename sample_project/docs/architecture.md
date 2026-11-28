@@ -64,7 +64,7 @@ project/
 │       ├── measure_screen.c/h        # 根页:测量主界面(折射率/READY/实时温度)
 │       ├── home_screen.c/h           # 菜单页,相机/调光入口
 │       ├── brightness_screen.c/h     # 调光
-│       ├── camera_screen.c/h         # 相机预览(整页 GRAY256)
+│       ├── camera_screen.c/h         # 相机预览(RGB565 灰阶色直写)
 │       └── boot_anim_screen.c/h      # 开机 Logo 播放(不进页栈)
 │
 ├── tools/                            # 上位机,Python venv 在 tools/.venv
@@ -82,7 +82,7 @@ project/
 
 | 模块 | 职责 |
 |------|------|
-| `oled` | CO5300 初始化(软复位,无 RESX)；`oled_set_format` 切 RGB565/GRAY256；预览直写 `oled_draw_bitmap`/`oled_draw_end`；句柄供 LVGL |
+| `oled` | CO5300 初始化(软复位,无 RESX,RGB565)；预览直写 `oled_draw_bitmap`/`oled_draw_end`；句柄供 LVGL |
 | `camera` | OV5645 初始化/曝光/增益,CSI 帧回调；三块 RAW10 帧缓冲，一套 `cam_hold_raw10`/`cam_unhold_raw10` |
 | `pc_host` | USB 复合设备：`pc_host.c` 描述符与栈任务；`pc_host_cdc` 字节管道；`pc_host_bulk` RAW10 发流（见 `pc_host.md`） |
 | `key` | 按键扫描任务,去抖/长按/连按,事件入队 `key_receive` |
@@ -240,7 +240,7 @@ Device: camera ── PSRAM RAW10 帧缓冲(1944x1944 居中裁剪源)
 UI: camera_screen ── 灰度缩放成 466x466,双缓冲轮换
    ↓ (绕过 LVGL,TE 消隐沿对齐,避开帧率字/按钮区域)
 Device: oled ── oled_draw_bitmap / oled_draw_end 直写 CO5300
-   (停页期间整屏 GRAY256,见 preview.md)
+   (始终 RGB565,见 preview.md)
 ```
 
 RAW10 经三套 DMA 零拷贝上电脑见 `usb_raw10.md`;曝光/增益/亮度走 CDC 寄存器读写,见 `protocol.md`。

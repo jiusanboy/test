@@ -13,7 +13,6 @@
 #include "esp_cache.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_lvgl_port.h"
 #include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -21,6 +20,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "oled.h"
+#include "sdkconfig.h"
 #include "thermo.h"
 #include "ui_manager.h"
 
@@ -29,10 +29,10 @@
 /* 屏的 TE。初始化表里的 0x35 会让 CO5300 在垂直消隐时输出脉冲。 */
 #define LCD_TE GPIO_NUM_12
 
-/* 全高 1944 的正中间方块。预览页停留在 GRAY256，离开后再回到 RGB565。 */
+/* 全高 1944 的正中间方块。预览始终 RGB565（亮度写成灰阶色），不切面板格式。 */
 #define PREVIEW_W  466
 #define PREVIEW_H  466
-#define PREVIEW_BYTES ((size_t)PREVIEW_W * PREVIEW_H)
+#define PREVIEW_BYTES ((size_t)PREVIEW_W * PREVIEW_H * sizeof(uint16_t))
 #define PREVIEW_SYNC  ((PREVIEW_BYTES + 63u) & ~63u)
 #define SRC_SIDE   1944
 #define BIN_SIDE   (SRC_SIDE / 2)
@@ -44,7 +44,7 @@
 #define UNPACK_X0  SRC_X0
 #define UNPACK_SPAN ((((PREVIEW_W - 1) * BIN_SIDE) / PREVIEW_W) * 2 + 2)
 #define UNPACK_W   (((UNPACK_SPAN + 3) / 4) * 4)
-#define PACK_CAP   (16 * 1024)
+#define PACK_CAP   (32 * 1024)
 
 _Static_assert(SRC_SIDE % 2 == 0, "bayer pair");
 _Static_assert(SRC_X0 % 4 == 0, "square x");
@@ -74,7 +74,7 @@ static lv_obj_t *s_info;
 static lv_obj_t *s_btn;
 static lv_obj_t *s_thermo;
 static lv_timer_t *s_timer;
-static uint8_t *s_frame[2];
+static uint16_t *s_frame[2];
 static bool s_te_ready;
 static volatile bool s_preview_on;
 static SemaphoreHandle_t s_te_sem;
@@ -144,6 +144,18 @@ static uint8_t cell_gray(const uint16_t *even, const uint16_t *odd, int lx)
     uint8_t y = (uint8_t)((r + g * 2 + b) >> 4);
 
     return y;
+}
+
+/* 亮度 → RGB565；与 LVGL 相同的字节序（CONFIG_UI_SWAP_BYTES）。 */
+static uint16_t gray_to_rgb565(uint8_t y)
+{
+    uint16_t v = (uint16_t)(((y >> 3) << 11) | ((y >> 2) << 5) | (y >> 3));
+
+#if CONFIG_UI_SWAP_BYTES
+    return (uint16_t)((v << 8) | (v >> 8));
+#else
+    return v;
+#endif
 }
 
 static void unpack_row(const uint8_t *packed, int frame_y, uint16_t *dst)
@@ -226,13 +238,13 @@ static void te_init(void)
     ESP_LOGI(TAG, "TE irq GPIO12 posedge");
 }
 
-static void render_preview(const uint8_t *packed, uint8_t *gray)
+static void render_preview(const uint8_t *packed, uint16_t *rgb)
 {
     int last_y = -1;
 
     for (int oy = 0; oy < PREVIEW_H; oy++) {
         int y = SRC_Y0 + (int)s_by[oy] * 2;
-        uint8_t *dst = gray + (size_t)oy * PREVIEW_W;
+        uint16_t *dst = rgb + (size_t)oy * PREVIEW_W;
 
         if (y != last_y) {
             unpack_row(packed, y, s_even);
@@ -240,7 +252,7 @@ static void render_preview(const uint8_t *packed, uint8_t *gray)
             last_y = y;
         }
         for (int ox = 0; ox < PREVIEW_W; ox++) {
-            *dst++ = cell_gray(s_even, s_odd, (int)s_bx[ox] * 2);
+            *dst++ = gray_to_rgb565(cell_gray(s_even, s_odd, (int)s_bx[ox] * 2));
         }
     }
 }
@@ -348,7 +360,7 @@ static void snap_hole(lv_obj_t *obj, hole_t *hole)
     }
 }
 
-static void draw_span(const uint8_t *frame, int x, int y, int w, int h)
+static void draw_span(const uint16_t *frame, int x, int y, int w, int h)
 {
     size_t nbytes;
 
@@ -359,13 +371,13 @@ static void draw_span(const uint8_t *frame, int x, int y, int w, int h)
         (void)oled_draw_bitmap(0, y, PREVIEW_W, y + h, frame + (size_t)y * PREVIEW_W);
         return;
     }
-    nbytes = (size_t)w * (size_t)h;
+    nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
     if (s_pack && nbytes <= PACK_CAP) {
         uint8_t *dst = s_pack;
 
         for (int row = 0; row < h; row++) {
-            memcpy(dst, frame + ((size_t)y + row) * PREVIEW_W + x, (size_t)w);
-            dst += w;
+            memcpy(dst, frame + ((size_t)y + row) * PREVIEW_W + x, (size_t)w * sizeof(uint16_t));
+            dst += (size_t)w * sizeof(uint16_t);
         }
         if (esp_ptr_external_ram(s_pack)) {
             size_t sync = (nbytes + 63u) & ~63u;
@@ -379,16 +391,16 @@ static void draw_span(const uint8_t *frame, int x, int y, int w, int h)
         return;
     }
     for (int row = 0; row < h; row += 2) {
-        uint8_t tmp[PREVIEW_W * 2];
+        uint16_t tmp[PREVIEW_W * 2];
 
-        memcpy(tmp, frame + ((size_t)y + row) * PREVIEW_W + x, (size_t)w);
-        memcpy(tmp + w, frame + ((size_t)y + row + 1) * PREVIEW_W + x, (size_t)w);
+        memcpy(tmp, frame + ((size_t)y + row) * PREVIEW_W + x, (size_t)w * sizeof(uint16_t));
+        memcpy(tmp + w, frame + ((size_t)y + row + 1) * PREVIEW_W + x, (size_t)w * sizeof(uint16_t));
         (void)oled_draw_bitmap(x, y + row, x + w, y + row + 2, tmp);
     }
 }
 
 /* 整幅只写画面。帧率字和返回按钮占住的格子留下，避免每帧盖掉再重画。 */
-static void draw_preview_frame(const uint8_t *frame)
+static void draw_preview_frame(const uint16_t *frame)
 {
     int y = 0;
 
@@ -429,12 +441,12 @@ static void camera_tick(lv_timer_t *timer)
     xQueueSend(s_free_q, &idx, portMAX_DELAY);
     if (!s_logged) {
         s_logged = true;
-        ESP_LOGI(TAG, "sample %dx%d from x=%d y=%d -> %dx%d gray256 page, %d ms",
+        ESP_LOGI(TAG, "sample %dx%d from x=%d y=%d -> %dx%d rgb565, %d ms",
                  SRC_SIDE, SRC_SIDE, SRC_X0, SRC_Y0, PREVIEW_W, PREVIEW_H, PREVIEW_MS);
     }
 }
 
-/* 上面一行是 ADC 折算的脚电压，下面一行是温度。探头异常时温度显示横线。这一页是灰阶，标签跟着画面一起是黑白。 */
+/* 上面一行是 ADC 折算的脚电压，下面一行是温度。探头异常时温度显示横线。 */
 static void show_thermo(void)
 {
     int raw = 0;
@@ -484,8 +496,8 @@ static void camera_on_create(ui_page_t *page, void *param)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
     te_init();
-    s_frame[0] = heap_caps_aligned_calloc(64, 1, PREVIEW_SYNC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_frame[1] = heap_caps_aligned_calloc(64, 1, PREVIEW_SYNC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_frame[0] = (uint16_t *)heap_caps_aligned_calloc(64, 1, PREVIEW_SYNC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_frame[1] = (uint16_t *)heap_caps_aligned_calloc(64, 1, PREVIEW_SYNC, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_frame[0] || !s_frame[1]) {
         ESP_LOGE(TAG, "no preview buffer");
         heap_caps_free(s_frame[0]);
@@ -579,8 +591,6 @@ static void camera_on_enter(ui_page_t *page, void *param)
     s_thermo_mv = -1;
     s_thermo_temp = THERMO_TEMP_INVALID;
     show_thermo();
-    oled_set_format(OLED_FORMAT_GRAY256);
-    lvgl_port_set_gray_output(true);
     if (!s_frame[0] || !s_frame[1] || s_timer) {
         return;
     }
@@ -601,8 +611,6 @@ static void camera_on_exit(ui_page_t *page)
     }
     s_preview_on = false;
     preview_stop();
-    lvgl_port_set_gray_output(false);
-    oled_set_format(OLED_FORMAT_RGB565);
     cam_unhold_raw10();
 }
 

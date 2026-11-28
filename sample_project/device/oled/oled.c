@@ -6,6 +6,7 @@
 #include "driver/spi_master.h"
 #include "esp_lcd_co5300.h"
 #include "esp_lcd_io_spi.h"
+#include "esp_lcd_panel_commands.h"
 #include "esp_log.h"
 #include "esp_check.h"
 #include "freertos/FreeRTOS.h"
@@ -26,6 +27,10 @@
 #define LCD_D3     GPIO_NUM_6
 #define LCD_CS     GPIO_NUM_7
 #define LCD_X_GAP 6
+
+/* 与官方 esp_lcd_co5300 QSPI 路径一致：opcode=0x02，命令在 bit15:8。 */
+#define OLED_QSPI_WRITE_CMD(cmd) \
+    ((((uint32_t)0x02u) << 24) | ((((uint32_t)(cmd)) & 0xffu) << 8))
 
 /* Variables ----------------------------------------------------------------- */
 
@@ -66,20 +71,6 @@ esp_lcd_panel_io_handle_t oled_get_io(void)
     return s_io;
 }
 
-esp_err_t oled_set_format(oled_format_e fmt)
-{
-    if (!s_panel) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (fmt == OLED_FORMAT_GRAY256) {
-        return esp_lcd_panel_co5300_set_gray256(s_panel, true);
-    }
-    if (fmt == OLED_FORMAT_RGB565) {
-        return esp_lcd_panel_co5300_set_gray256(s_panel, false);
-    }
-    return ESP_ERR_INVALID_ARG;
-}
-
 esp_err_t oled_draw_bitmap(int x_start, int y_start, int x_end, int y_end,
                            const void *color_data)
 {
@@ -91,10 +82,11 @@ esp_err_t oled_draw_bitmap(int x_start, int y_start, int x_end, int y_end,
 
 esp_err_t oled_draw_end(void)
 {
-    if (!s_panel) {
+    if (!s_io) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_lcd_panel_co5300_flush_wait(s_panel);
+    /* 空命令卡住直到上一笔 color 传完，不改 3Ah。 */
+    return esp_lcd_panel_io_tx_param(s_io, (int)OLED_QSPI_WRITE_CMD(LCD_CMD_NOP), NULL, 0);
 }
 
 esp_err_t oled_init(void)
