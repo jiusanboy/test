@@ -88,5 +88,5 @@ void app_main(void)
         ESP_ERROR_CHECK(cam_start());
     }
     ESP_ERROR_CHECK(pc_host_start());
-    ESP_ERROR_CHECK(protocol_cdc_start());
+    protocol_cdc_init();
 }

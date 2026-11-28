@@ -44,6 +44,7 @@
 #define UNPACK_X0  SRC_X0
 #define UNPACK_SPAN ((((PREVIEW_W - 1) * BIN_SIDE) / PREVIEW_W) * 2 + 2)
 #define UNPACK_W   (((UNPACK_SPAN + 3) / 4) * 4)
+#define PACK_CAP   (16 * 1024)
 
 _Static_assert(SRC_SIDE % 2 == 0, "bayer pair");
 _Static_assert(SRC_X0 % 4 == 0, "square x");
@@ -79,12 +80,9 @@ static volatile bool s_preview_on;
 static SemaphoreHandle_t s_te_sem;
 static volatile uint32_t s_te_dt_us;
 static uint32_t s_te_wait_us;
+static int64_t s_te_edge_us;
 static int64_t s_send_t0;
 
-bool camera_preview_is_on(void)
-{
-    return s_preview_on;
-}
 static uint16_t s_bx[PREVIEW_W];
 static uint16_t s_by[PREVIEW_H];
 static uint16_t s_even[UNPACK_W];
@@ -102,9 +100,6 @@ static uint8_t *s_pack;
 static bool s_holes_ready;
 static int s_thermo_mv;
 static int s_thermo_temp;
-
-#define PACK_CAP (16 * 1024)
-
 static hole_t s_hole[3];
 
 static void show_thermo(void);
@@ -169,8 +164,6 @@ static void unpack_row(const uint8_t *packed, int frame_y, uint16_t *dst)
         dst += 4;
     }
 }
-
-static int64_t s_te_edge_us;
 
 static void te_isr(void *arg)
 {
@@ -277,7 +270,6 @@ static void preview_compute(void *arg)
         int idx = -1;
         const void *ptr = NULL;
         size_t n = 0;
-        bool release = false;
         int64_t t0;
 
         if (xQueueReceive(s_free_q, &idx, pdMS_TO_TICKS(20)) != pdTRUE) {
@@ -287,7 +279,8 @@ static void preview_compute(void *arg)
             break;
         }
         t0 = esp_timer_get_time();
-        if (!cam_view_lock(&ptr, &n, 0, 0, &release)) {
+        /* Bulk 占用时 hold 失败，本帧跳过。 */
+        if (!cam_hold_raw10(&ptr, &n, NULL)) {
             xQueueSend(s_free_q, &idx, 0);
             continue;
         }
@@ -298,9 +291,7 @@ static void preview_compute(void *arg)
         } else {
             n = 0;
         }
-        if (release) {
-            cam_view_release();
-        }
+        cam_unhold_raw10();
         if (n == 0 || !s_preview_run) {
             xQueueSend(s_free_q, &idx, 0);
             if (!s_preview_run) {
@@ -357,7 +348,7 @@ static void snap_hole(lv_obj_t *obj, hole_t *hole)
     }
 }
 
-static void draw_span(esp_lcd_panel_handle_t panel, const uint8_t *frame, int x, int y, int w, int h)
+static void draw_span(const uint8_t *frame, int x, int y, int w, int h)
 {
     size_t nbytes;
 
@@ -365,7 +356,7 @@ static void draw_span(esp_lcd_panel_handle_t panel, const uint8_t *frame, int x,
         return;
     }
     if (x == 0 && w == PREVIEW_W) {
-        esp_lcd_panel_draw_bitmap(panel, 0, y, PREVIEW_W, y + h, frame + (size_t)y * PREVIEW_W);
+        (void)oled_draw_bitmap(0, y, PREVIEW_W, y + h, frame + (size_t)y * PREVIEW_W);
         return;
     }
     nbytes = (size_t)w * (size_t)h;
@@ -384,7 +375,7 @@ static void draw_span(esp_lcd_panel_handle_t panel, const uint8_t *frame, int x,
             }
             esp_cache_msync(s_pack, sync, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
         }
-        esp_lcd_panel_draw_bitmap(panel, x, y, x + w, y + h, s_pack);
+        (void)oled_draw_bitmap(x, y, x + w, y + h, s_pack);
         return;
     }
     for (int row = 0; row < h; row += 2) {
@@ -392,12 +383,12 @@ static void draw_span(esp_lcd_panel_handle_t panel, const uint8_t *frame, int x,
 
         memcpy(tmp, frame + ((size_t)y + row) * PREVIEW_W + x, (size_t)w);
         memcpy(tmp + w, frame + ((size_t)y + row + 1) * PREVIEW_W + x, (size_t)w);
-        esp_lcd_panel_draw_bitmap(panel, x, y + row, x + w, y + row + 2, tmp);
+        (void)oled_draw_bitmap(x, y + row, x + w, y + row + 2, tmp);
     }
 }
 
 /* 整幅只写画面。帧率字和返回按钮占住的格子留下，避免每帧盖掉再重画。 */
-static void draw_preview_frame(esp_lcd_panel_handle_t panel, const uint8_t *frame)
+static void draw_preview_frame(const uint8_t *frame)
 {
     int y = 0;
 
@@ -409,18 +400,17 @@ static void draw_preview_frame(esp_lcd_panel_handle_t panel, const uint8_t *fram
         s_holes_ready = true;
     }
     for (int i = 0; i < 3; i++) {
-        draw_span(panel, frame, 0, y, PREVIEW_W, s_hole[i].y0 - y);
-        draw_span(panel, frame, 0, s_hole[i].y0, s_hole[i].x0, s_hole[i].y1 - s_hole[i].y0);
-        draw_span(panel, frame, s_hole[i].x1, s_hole[i].y0, PREVIEW_W - s_hole[i].x1, s_hole[i].y1 - s_hole[i].y0);
+        draw_span(frame, 0, y, PREVIEW_W, s_hole[i].y0 - y);
+        draw_span(frame, 0, s_hole[i].y0, s_hole[i].x0, s_hole[i].y1 - s_hole[i].y0);
+        draw_span(frame, s_hole[i].x1, s_hole[i].y0, PREVIEW_W - s_hole[i].x1, s_hole[i].y1 - s_hole[i].y0);
         y = s_hole[i].y1;
     }
-    draw_span(panel, frame, 0, y, PREVIEW_W, PREVIEW_H - y);
+    draw_span(frame, 0, y, PREVIEW_W, PREVIEW_H - y);
 }
 
 static void camera_tick(lv_timer_t *timer)
 {
     int idx = -1;
-    esp_lcd_panel_handle_t panel;
 
     (void)timer;
     if (!s_frame[0] || !s_frame[1] || !s_info || !s_btn || !s_thermo || !s_ready_q) {
@@ -429,15 +419,10 @@ static void camera_tick(lv_timer_t *timer)
     if (xQueueReceive(s_ready_q, &idx, pdMS_TO_TICKS(50)) != pdTRUE || idx < 0 || idx > 1) {
         return;
     }
-    panel = oled_get_panel();
     esp_cache_msync(s_frame[idx], PREVIEW_SYNC, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-    if (!panel) {
-        xQueueSend(s_free_q, &idx, portMAX_DELAY);
-        return;
-    }
     te_wait_edge();
-    draw_preview_frame(panel, s_frame[idx]);
-    oled_flush_wait();
+    draw_preview_frame(s_frame[idx]);
+    (void)oled_draw_end();
     show_stats(s_gray_us[idx], s_send_t0 ? (uint32_t)(esp_timer_get_time() - s_send_t0) : 0);
     show_thermo();
     lv_refr_now(lv_display_get_default());
@@ -594,7 +579,7 @@ static void camera_on_enter(ui_page_t *page, void *param)
     s_thermo_mv = -1;
     s_thermo_temp = THERMO_TEMP_INVALID;
     show_thermo();
-    oled_set_gray256(true);
+    oled_set_format(OLED_FORMAT_GRAY256);
     lvgl_port_set_gray_output(true);
     if (!s_frame[0] || !s_frame[1] || s_timer) {
         return;
@@ -617,8 +602,8 @@ static void camera_on_exit(ui_page_t *page)
     s_preview_on = false;
     preview_stop();
     lvgl_port_set_gray_output(false);
-    oled_set_gray256(false);
-    cam_view_release();
+    oled_set_format(OLED_FORMAT_RGB565);
+    cam_unhold_raw10();
 }
 
 static void camera_on_destroy(ui_page_t *page)
@@ -645,6 +630,11 @@ static ui_page_t s_page = {
 };
 
 /* Public -------------------------------------------------------------------- */
+
+bool camera_preview_is_on(void)
+{
+    return s_preview_on;
+}
 
 ui_page_t *camera_screen_page_create(void)
 {

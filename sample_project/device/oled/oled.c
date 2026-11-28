@@ -34,33 +34,7 @@ static const char *TAG = "oled";
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 
-/* Public -------------------------------------------------------------------- */
-
-esp_lcd_panel_handle_t oled_get_panel(void)
-{
-    return s_panel;
-}
-
-esp_lcd_panel_io_handle_t oled_get_io(void)
-{
-    return s_io;
-}
-
-esp_err_t oled_set_gray256(bool on)
-{
-    if (!s_panel) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return esp_lcd_panel_co5300_set_gray256(s_panel, on);
-}
-
-esp_err_t oled_flush_wait(void)
-{
-    if (!s_panel) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return esp_lcd_panel_co5300_flush_wait(s_panel);
-}
+/* Private ------------------------------------------------------------------- */
 
 static esp_err_t oled_power_on(void)
 {
@@ -78,6 +52,49 @@ static esp_err_t oled_power_on(void)
     vTaskDelay(pdMS_TO_TICKS(20));
     ESP_LOGI(TAG, "OLED_PWR_EN GPIO53 high");
     return ESP_OK;
+}
+
+/* Public -------------------------------------------------------------------- */
+
+esp_lcd_panel_handle_t oled_get_panel(void)
+{
+    return s_panel;
+}
+
+esp_lcd_panel_io_handle_t oled_get_io(void)
+{
+    return s_io;
+}
+
+esp_err_t oled_set_format(oled_format_e fmt)
+{
+    if (!s_panel) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (fmt == OLED_FORMAT_GRAY256) {
+        return esp_lcd_panel_co5300_set_gray256(s_panel, true);
+    }
+    if (fmt == OLED_FORMAT_RGB565) {
+        return esp_lcd_panel_co5300_set_gray256(s_panel, false);
+    }
+    return ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t oled_draw_bitmap(int x_start, int y_start, int x_end, int y_end,
+                           const void *color_data)
+{
+    if (!s_panel) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return esp_lcd_panel_draw_bitmap(s_panel, x_start, y_start, x_end, y_end, color_data);
+}
+
+esp_err_t oled_draw_end(void)
+{
+    if (!s_panel) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return esp_lcd_panel_co5300_flush_wait(s_panel);
 }
 
 esp_err_t oled_init(void)

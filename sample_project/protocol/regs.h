@@ -15,17 +15,12 @@ extern "C" {
  */
 typedef enum {
     /* 0x00xx camera */
-    REG_EXPOSURE_US = 0x0001,  /* RW exposure, us. 1 .. cam_get_max_exp_us() */
+    REG_EXPOSURE_US = 0x0001,  /* RW exposure, us. 1 .. CAM_EXP_MAX_US */
     REG_GAIN_X10 = 0x0002,     /* RW gain, 0.1x. STORAGE_GAIN_X10_MIN..MAX */
-    REG_FRAME_US = 0x0008,     /* RO current frame duration, us */
-    REG_FRAMES = 0x0009,       /* RO cumulative CSI frames */
-    REG_CSI_ERR = 0x000A,      /* RO cumulative CSI errors */
     /* 0x10xx light */
     REG_LED_PERCENT = 0x1001,  /* RW brightness, 0..STORAGE_LED_PERCENT_MAX */
     /* 0x20xx link */
-    REG_PREVIEW_ON = 0x2001,   /* RW Bulk preview switch, 0/1 */
-    REG_USB_SENT = 0x2008,     /* RO Bulk frames sent */
-    REG_USB_SKIP = 0x2009,     /* RO Bulk frames skipped */
+    REG_PREVIEW_ON = 0x2001,   /* RW Bulk stream switch, 0/1 */
     /* 0x30xx sensor */
     REG_TEMP_C_X100 = 0x3001,  /* RO liquid temperature, i32, 0.01 °C; THERMO_TEMP_INVALID when invalid */
 } reg_addr_e;

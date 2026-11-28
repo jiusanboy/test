@@ -5,11 +5,6 @@
 #include "esp_timer.h"
 #include "key.h"
 
-static lv_group_t *s_group;
-static uint32_t s_last_key;
-static bool s_need_release;
-static void (*s_handler)(const key_event_t *event);
-
 /* Defines ------------------------------------------------------------------- */
 
 /* 双键同按 2 秒的组合检测:独立于各页自己的按键处理,事件照常转发 */
@@ -17,17 +12,16 @@ static void (*s_handler)(const key_event_t *event);
 
 /* Variables ----------------------------------------------------------------- */
 
+static lv_group_t *s_group;
+static uint32_t s_last_key;
+static bool s_need_release;
+static void (*s_handler)(const key_event_t *event);
 static bool s_key_down[KEY_NUM];
 static int64_t s_both_since;
 static bool s_combo_fired;
 static void (*s_combo_handler)(void);
 
-/* Public -------------------------------------------------------------------- */
-
-void ui_input_set_combo_handler(void (*handler)(void))
-{
-    s_combo_handler = handler;
-}
+/* Private ------------------------------------------------------------------- */
 
 static void combo_feed(const key_event_t *event)
 {
@@ -56,11 +50,6 @@ static void combo_poll(void)
             s_combo_handler();
         }
     }
-}
-
-void ui_input_set_handler(void (*handler)(const key_event_t *event))
-{
-    s_handler = handler;
 }
 
 static void keypad_read(lv_indev_t *indev, lv_indev_data_t *data)
@@ -99,6 +88,18 @@ static void keypad_read(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = LV_INDEV_STATE_PRESSED;
     s_last_key = data->key;
     s_need_release = true;
+}
+
+/* Public -------------------------------------------------------------------- */
+
+void ui_input_set_combo_handler(void (*handler)(void))
+{
+    s_combo_handler = handler;
+}
+
+void ui_input_set_handler(void (*handler)(const key_event_t *event))
+{
+    s_handler = handler;
 }
 
 void ui_input_init(void)

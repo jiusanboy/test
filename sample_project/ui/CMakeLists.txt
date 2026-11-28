@@ -17,6 +17,7 @@ idf_component_register(SRCS "ui.c"
                                 camera
                                 thermo
                                 storage
+                                protocol
                                 esp_timer
                                 esp_driver_gpio
                                 esp_driver_jpeg

@@ -11,8 +11,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "thermo_rt_table.h"
-
 /* Defines ------------------------------------------------------------------- */
 
 /* GPIO52 是 ADC2 通道 3。 */
@@ -21,15 +19,13 @@
 #define THERMO_SAMPLES      8
 #define THERMO_PERIOD_MS    200
 
-/* 1=按厂商 R-T 表插值（默认），0=按 B25/85=3435 公式。 */
-#define THERMO_USE_TABLE    1
-
 /* 10K NTC，3.3 V 系统里实测分压电源 3.278 V，经 10 kΩ 上拉，热敏电阻到地。
  * ADC 满量程是片内基准，未校准按标称 3.3 V。分压电源实测 3.278 V，两者不同，不能约掉。 */
 #define THERMO_ADC_FS_V     3.3f
 #define THERMO_VCC_V        3.278f
 #define THERMO_ADC_MAX      4095.0f
 #define THERMO_RUP_KOHM     10.0f
+#define THERMO_R25_KOHM     10.0f
 #define THERMO_B            3435.0f
 #define THERMO_T25_K        298.15f
 #define THERMO_TEMP_MIN_C   (-40.0f)
@@ -99,37 +95,15 @@ static float raw_to_kohm(int raw, int mv)
     return THERMO_RUP_KOHM * v / top;
 }
 
-#if THERMO_USE_TABLE
-/* 厂商 R-T 表线性插值。表随温度升高阻值下降。 */
-static int kohm_to_c_x100_table(float r_kohm)
+/* B25/85=3435：T = B·T25 / (T25·ln(R/R25) + B)。25–85 ℃ 较准，两端会漂。 */
+static int kohm_to_c_x100(float r_kohm)
 {
-    if (r_kohm >= thermo_rt_kohm[0]) {
-        return THERMO_RT_T_MIN * 100;
-    }
-    if (r_kohm <= thermo_rt_kohm[THERMO_RT_COUNT - 1]) {
-        return (THERMO_RT_T_MIN + THERMO_RT_COUNT - 1) * 100;
-    }
-    for (int i = 0; i < THERMO_RT_COUNT - 1; i++) {
-        float r0 = thermo_rt_kohm[i];
-        float r1 = thermo_rt_kohm[i + 1];
-
-        if (r_kohm <= r0 && r_kohm >= r1) {
-            float frac = (r0 - r_kohm) / (r0 - r1);
-            return (int)lrintf(((float)(THERMO_RT_T_MIN + i) + frac) * 100.0f);
-        }
-    }
-    return THERMO_TEMP_INVALID;
-}
-#else
-/* B25/85=3435 公式。25 到 85 度之间准，离开这个区间会漂。 */
-static int kohm_to_c_x100_beta(float r_kohm)
-{
-    float t_k = (THERMO_B * THERMO_T25_K) / (THERMO_T25_K * logf(r_kohm / 10.0f) + THERMO_B);
+    float t_k = (THERMO_B * THERMO_T25_K) /
+                (THERMO_T25_K * logf(r_kohm / THERMO_R25_KOHM) + THERMO_B);
     float t_c = t_k - 273.15f;
 
     return (int)lrintf(t_c * 100.0f);
 }
-#endif
 
 /* 原始值换成 0.01 摄氏度。碰到 0 或满刻度视为探头异常。 */
 static int raw_to_c_x100(int raw, int mv)
@@ -140,14 +114,7 @@ static int raw_to_c_x100(int raw, int mv)
     if (r_kohm <= 0.0f) {
         return THERMO_TEMP_INVALID;
     }
-#if THERMO_USE_TABLE
-    t = kohm_to_c_x100_table(r_kohm);
-#else
-    t = kohm_to_c_x100_beta(r_kohm);
-#endif
-    if (t == THERMO_TEMP_INVALID) {
-        return t;
-    }
+    t = kohm_to_c_x100(r_kohm);
     if (t < (int)(THERMO_TEMP_MIN_C * 100.0f) || t > (int)(THERMO_TEMP_MAX_C * 100.0f)) {
         return THERMO_TEMP_INVALID;
     }
@@ -209,8 +176,7 @@ esp_err_t thermo_init(void)
         ESP_LOGE(TAG, "task failed");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "gpio52 adc2 ch3, %d ms, %s", THERMO_PERIOD_MS,
-             THERMO_USE_TABLE ? "R-T table" : "beta 3435");
+    ESP_LOGI(TAG, "gpio52 adc2 ch3, %d ms, beta 3435", THERMO_PERIOD_MS);
     return ESP_OK;
 }
 

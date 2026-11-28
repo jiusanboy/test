@@ -2,7 +2,7 @@
 
 ESP32-P4 + LVGL v9.6。466×466 圆屏 AMOLED（CO5300，QSPI）、OV5645 相机（MIPI CSI）、两个按键、温度传感器（ADC）、照明 LED、一根 Type-C USB。
 
-细分主题各有文档：显示控制器 `co5300.md`、预览送屏 `preview.md`、CDC 协议 `protocol.md`、RAW10 图像通道 `usb_raw10.md`。
+细分主题各有文档：显示控制器 `co5300.md`、预览送屏 `preview.md`、CDC 协议 `protocol.md`、RAW10 图像通道 `usb_raw10.md`、USB 设备层 `pc_host.md`。
 
 ---
 
@@ -39,7 +39,11 @@ project/
 ├── device/                           # 硬件驱动层
 │   ├── oled/                         # CO5300 面板 + QSPI IO,50 MHz
 │   ├── camera/                       # OV5645,CSI + DW-GDMA,三块 PSRAM 帧缓冲
-│   ├── pc_host/                      # TinyUSB 设备:CDC 字节流 + Vendor Bulk 图像管道
+│   ├── pc_host/                      # TinyUSB 设备(见 pc_host.md)
+│   │   ├── pc_host.c/h               # 描述符、栈任务 tusb、init/start
+│   │   ├── pc_host_cdc.c/h           # CDC 字节管道任务 pc_cdc
+│   │   ├── pc_host_bulk.c/h          # Vendor Bulk RAW10 发流任务 pc_bulk
+│   │   └── tusb_config.h             # TinyUSB 编译配置
 │   ├── key/                          # KEY0=GPIO46 KEY1=GPIO45,扫描任务只入队
 │   ├── thermo/                       # 温度:GPIO52 ADC2 ch3,200 ms 采样任务
 │   └── led/                          # 照明 LED 亮度
@@ -78,9 +82,9 @@ project/
 
 | 模块 | 职责 |
 |------|------|
-| `oled` | CO5300 初始化(软复位,无 RESX)、`3Ah` 格式切换、灰度模式、flush 等待 |
-| `camera` | OV5645 初始化/曝光/增益,CSI 帧回调,三块 RAW10 帧缓冲的持有/释放 |
-| `pc_host` | TinyUSB 设备与描述符;CDC 字节流(环形缓冲、`boot` 触发串);Bulk RAW10 发送管道 |
+| `oled` | CO5300 初始化(软复位,无 RESX)；`oled_set_format` 切 RGB565/GRAY256；预览直写 `oled_draw_bitmap`/`oled_draw_end`；句柄供 LVGL |
+| `camera` | OV5645 初始化/曝光/增益,CSI 帧回调；三块 RAW10 帧缓冲，一套 `cam_hold_raw10`/`cam_unhold_raw10` |
+| `pc_host` | USB 复合设备：`pc_host.c` 描述符与栈任务；`pc_host_cdc` 字节管道；`pc_host_bulk` RAW10 发流（见 `pc_host.md`） |
 | `key` | 按键扫描任务,去抖/长按/连按,事件入队 `key_receive` |
 | `thermo` | 200 ms 周期采样 ADC,`thermo_get` 任意时刻可取最新 0.01 °C(未采样/越界为 -32768 哨兵) |
 | `led` | 照明 LED 亮度 |
@@ -90,8 +94,8 @@ project/
 | 模块 | 职责 |
 |------|------|
 | `cdc_protocol.h` | 线上帧格式/功能码/结果码定义,与上位机 `tools/protocol/cdc_proto.py` 一一对应 |
-| `cdc_protocol` | 帧层:帧状态机 + CRC + 组帧;命令分发(GET_REGS/SET_REGS/GET_DEVICE_INFO,上位机连上后先发后者确认连通);被监视 RW 寄存器屏上本地改动时立即发单寄存器变化事件,无周期上报 |
-| `regs` | 寄存器表(分组地址:0x00xx 相机/0x10xx 光源/0x20xx 链路/0x30xx 传感):曝光/增益/亮度/预览是 RW,温度/帧长/统计是 RO;读写权限与范围校验集中在这里,对 camera/led/storage/thermo 的依赖也都集中在 regs.c,cdc_protocol.c 不直接调设备接口 |
+| `cdc_protocol` | 帧层:帧状态机 + CRC + 组帧;命令分发(GET_REGS/SET_REGS/GET_DEVICE_INFO);主动推 EVENT |
+| `regs` | 寄存器表(分组地址:0x00xx 相机/0x10xx 光源/0x20xx 链路/0x30xx 传感):曝光/增益/亮度/预览是 RW,温度是 RO;读写权限与范围校验集中在这里,对 camera/led/storage/thermo 的依赖也都集中在 regs.c,cdc_protocol.c 不直接调设备接口 |
 
 ### 3.3 应用层(ui/)
 
@@ -119,10 +123,10 @@ project/
 
 ```
 storage → LED(套保存亮度) → thermo → key → oled → ui → camera(套保存参数)
-        → pc_host_init → cam_start → pc_host_start → protocol_cdc_start
+        → pc_host_init → cam_start → pc_host_start → protocol_cdc_init
 ```
 
-顺序由依赖决定：storage 最先，LED 和 camera 要套 NVS 里保存的亮度和相机参数；oled 成功才进 ui；`pc_host_init` 先建好 USB 设备，`cam_start` 开流出图后 `pc_host_start` 才放 Bulk 发送；`protocol_cdc_start` 最后，它依赖 pc_host 的 CDC 字节流。
+顺序由依赖决定：storage 最先，LED 和 camera 要套 NVS 里保存的亮度和相机参数；oled 成功才进 ui；`pc_host_init` 先建好 USB 设备，`cam_start` 开流出图后 `pc_host_start` 才放 Bulk 发送；`protocol_cdc_init` 最后，它向 pc_host 的 CDC 任务注册 RX 回调。
 
 ### 4.2 UI 两段式启动
 
@@ -235,7 +239,7 @@ Device: camera ── PSRAM RAW10 帧缓冲(1944x1944 居中裁剪源)
    ↓ (页面内的 preview 任务,§7,不碰 LVGL)
 UI: camera_screen ── 灰度缩放成 466x466,双缓冲轮换
    ↓ (绕过 LVGL,TE 消隐沿对齐,避开帧率字/按钮区域)
-Device: oled ── esp_lcd_panel_draw_bitmap 直写 CO5300
+Device: oled ── oled_draw_bitmap / oled_draw_end 直写 CO5300
    (停页期间整屏 GRAY256,见 preview.md)
 ```
 
@@ -251,7 +255,7 @@ RAW10 经三套 DMA 零拷贝上电脑见 `usb_raw10.md`;曝光/增益/亮度走
 |------|-----|--------|------|
 | `tusb` | 4096 | 18（钉核 1） | TinyUSB 协议栈 |
 | `pc_bulk` | 6144 | 8 | Bulk RAW10 发送，6.5 fps 节拍 |
-| `pc_cdc` | 6144 | 5 | CDC 切帧、命令分发、变化事件 |
+| `pc_cdc` | 6144 | 5 | CDC 任务（pc_host_cdc）；协议切帧/分发经注册 RX 回调在其中执行 |
 | `cam` | 4096 | 5 | 每秒统计打印 fps、帧数、CSI 错误 |
 | `key` | 3072 | 5 | 双键扫描，事件入队 |
 | `thermo` | 2048 | 3 | 200 ms ADC 采样，只更新缓存 |
@@ -269,8 +273,8 @@ RAW10 经三套 DMA 零拷贝上电脑见 `usb_raw10.md`;曝光/增益/亮度走
 线程之间的规矩三条：
 
 1. **只有 taskLVGL 碰 LVGL**。key 事件入队、thermo 只写缓存、UI 页用 `lv_timer` 在 taskLVGL 里拉数据——没有跨任务调 LVGL API，不需要锁；
-2. **图像帧不过任务之手**。CSI DMA 直写 PSRAM 三块帧缓冲，pc_bulk 和 preview 用 hold/unhold 借帧，全程零 CPU 拷贝；
-3. **只有 pc_cdc 和上位机说话**，设备访问全部经 regs.c 寄存器表；事件只在无 RX 的空闲拍发，应答优先。
+2. **图像帧不过任务之手**。CSI DMA 直写 PSRAM 三块帧缓冲；借帧只有一套 `cam_hold_raw10`/`cam_unhold_raw10`，Bulk 与屏上预览互斥（一方占用时另一方该帧跳过），全程零 CPU 拷贝；
+3. **控制面只经协议层与上位机收发**（CDC 收帧与 EVENT 上报）；设备访问全部经 regs.c 寄存器表。
 
 ---
 

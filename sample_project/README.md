@@ -22,5 +22,6 @@
 - [系统架构](docs/architecture.md)
 - [CDC 控制协议](docs/protocol.md)
 - [RAW10 图像通道](docs/usb_raw10.md)
+- [USB 设备层 pc_host](docs/pc_host.md)
 - [CO5300 显示控制器](docs/co5300.md)
 - [预览送屏](docs/preview.md)

@@ -36,6 +36,14 @@ static void page_exit(ui_page_t *page)
     }
 }
 
+static void page_dispose(ui_page_t *page)
+{
+    page_exit(page);
+    if (page->on_destroy) {
+        page->on_destroy(page);
+    }
+}
+
 /* Public -------------------------------------------------------------------- */
 
 void ui_page_delete_container(ui_page_t *page)
@@ -43,14 +51,6 @@ void ui_page_delete_container(ui_page_t *page)
     if (page && page->container) {
         lv_obj_delete_async(page->container);
         page->container = NULL;
-    }
-}
-
-static void page_dispose(ui_page_t *page)
-{
-    page_exit(page);
-    if (page->on_destroy) {
-        page->on_destroy(page);
     }
 }
 

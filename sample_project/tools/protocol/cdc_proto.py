@@ -46,15 +46,10 @@ RESULT_FAIL = 0x0001
 # 0x00xx 相机
 REG_EXPOSURE_US = 0x0001
 REG_GAIN_X10 = 0x0002
-REG_FRAME_US = 0x0008
-REG_FRAMES = 0x0009
-REG_CSI_ERR = 0x000A
 # 0x10xx 光源
 REG_LED_PERCENT = 0x1001
 # 0x20xx 链路
 REG_PREVIEW_ON = 0x2001
-REG_USB_SENT = 0x2008
-REG_USB_SKIP = 0x2009
 # 0x30xx 传感
 REG_TEMP_C_X100 = 0x3001
 
@@ -62,13 +57,8 @@ REG_TEMP_C_X100 = 0x3001
 REGS = {
     REG_EXPOSURE_US: {"name": "EXPOSURE_US", "rw": "RW", "min": 1, "max": 200000, "desc": "曝光，us"},
     REG_GAIN_X10: {"name": "GAIN_X10", "rw": "RW", "min": 10, "max": 155, "desc": "增益，0.1 倍"},
-    REG_FRAME_US: {"name": "FRAME_US", "rw": "RO", "min": None, "max": None, "desc": "当前一帧，us"},
-    REG_FRAMES: {"name": "FRAMES", "rw": "RO", "min": None, "max": None, "desc": "CSI 累计帧数"},
-    REG_CSI_ERR: {"name": "CSI_ERR", "rw": "RO", "min": None, "max": None, "desc": "CSI 累计错误"},
     REG_LED_PERCENT: {"name": "LED_PERCENT", "rw": "RW", "min": 0, "max": 100, "desc": "光源亮度，%"},
-    REG_PREVIEW_ON: {"name": "PREVIEW_ON", "rw": "RW", "min": 0, "max": 1, "desc": "Bulk 预览开关，0/1"},
-    REG_USB_SENT: {"name": "USB_SENT", "rw": "RO", "min": None, "max": None, "desc": "Bulk 已发帧数"},
-    REG_USB_SKIP: {"name": "USB_SKIP", "rw": "RO", "min": None, "max": None, "desc": "Bulk 跳过帧数"},
+    REG_PREVIEW_ON: {"name": "PREVIEW_ON", "rw": "RW", "min": 0, "max": 1, "desc": "Bulk 图像流开关，0/1"},
     REG_TEMP_C_X100: {"name": "TEMP_C_X100", "rw": "RO", "min": None, "max": None, "desc": "液体温度，i32，0.01 ℃"},
 }
 

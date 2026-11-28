@@ -2,7 +2,9 @@
 
 #include "brightness_screen.h"
 
+#include "cdc_protocol.h"
 #include "led.h"
+#include "regs.h"
 #include "storage.h"
 #include "ui_input.h"
 #include "ui_manager.h"
@@ -54,6 +56,7 @@ static void brightness_set(int pct)
     }
     led_set_percent((uint8_t)pct);
     (void)storage_save_value(STORAGE_ITEM_LED_PERCENT, led_get_percent());
+    protocol_cdc_send(PROTOCOL_CDC_MSG_EVENT, REG_LED_PERCENT, led_get_percent());
     brightness_show();
 }
 

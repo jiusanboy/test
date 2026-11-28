@@ -41,9 +41,8 @@
 /* RAW10 每像素 10 位，打包后一行字节数是 2592*10/8。 */
 #define CAM_FB_MAX  3
 
-/* 短曝光保持 15 帧。曝光长过这一帧时再把总行数拉长，最长支持 200 ms。 */
+/* 短曝光保持 15 帧。曝光长过这一帧时再把总行数拉长，最长支持 CAM_EXP_MAX_US。 */
 #define CAM_VTS_15FPS    1969
-#define CAM_EXP_MAX_US   200000UL
 
 /* 0x3036=105 时像素时钟回到 84 MHz。10 位、2 lane，每条 lane 840 Mbps。空等不改变这个速率。 */
 #define CAM_PLL_MULT   105
@@ -73,7 +72,6 @@ static size_t s_fb_size;
 static volatile int s_dma_idx;
 static uint8_t *volatile s_done;
 static uint8_t *volatile s_hold;
-static uint8_t *volatile s_view;
 static esp_cam_ctlr_handle_t s_ctlr;
 static volatile uint32_t s_frame_n;
 static volatile uint32_t s_csi_err_n;
@@ -105,14 +103,14 @@ static bool IRAM_ATTR s_camera_get_new_vb(esp_cam_ctlr_handle_t handle, esp_cam_
         int idx = s_dma_idx;
         s_dma_idx = (idx + 1) % s_fb_n;
         uint8_t *buf = s_fb[idx];
-        if (buf && buf != s_hold && buf != s_view && buf != s_done) {
+        if (buf && buf != s_hold && buf != s_done) {
             chosen = buf;
             break;
         }
     }
     if (!chosen) {
         for (int n = 0; n < s_fb_n; n++) {
-            if (s_fb[n] && s_fb[n] != s_hold && s_fb[n] != s_view) {
+            if (s_fb[n] && s_fb[n] != s_hold) {
                 chosen = s_fb[n];
                 break;
             }
@@ -167,6 +165,8 @@ static uint8_t rd_reg(uint16_t addr)
 
 /* Private ------------------------------------------------------------------- */
 
+static esp_err_t cam_set_duty(int percent);
+
 /* 官方表是 5MP YUV422，没有 RAW10。这里改输出格式，并把像素时钟和一帧总行数设成 CAM_FPS。 */
 static void apply_raw10_regs(void)
 {
@@ -216,17 +216,119 @@ static void write_vts(uint16_t vts)
     s_vts = vts;
 }
 
-static uint32_t cam_max_exp_us(void)
-{
-    return CAM_EXP_MAX_US;
-}
-
 static void write_exposure_units(uint32_t units)
 {
     wr_reg(0x3503, 0x03);
     wr_reg(0x3500, (uint8_t)((units >> 16) & 0x0f));
     wr_reg(0x3501, (uint8_t)((units >> 8) & 0xff));
     wr_reg(0x3502, (uint8_t)(units & 0xff));
+}
+
+static esp_err_t cam_set_duty(int percent)
+{
+    uint32_t us;
+    esp_err_t err;
+
+    if (percent < 1) {
+        percent = 1;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+    us = (uint32_t)((uint64_t)cam_frame_us() * (uint32_t)percent / 100u);
+    err = cam_set_exposure_us(us);
+    if (err == ESP_OK) {
+        s_duty = percent;
+    }
+    return err;
+}
+
+/* PWDN 先拉低按住掉电，再从 GPIO21 送出 24 MHz，然后拉高工作、放开复位。驱动里的 XCLK 宏是空的，不会自己出时钟。 */
+static esp_err_t cam_hw_start(void)
+{
+    gpio_config_t conf = {
+        .pin_bit_mask = (1ULL << CAM_PWDN) | (1ULL << CAM_RST),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&conf), TAG, "gpio");
+    gpio_set_level(CAM_PWDN, 0);
+    gpio_set_level(CAM_RST, 0);
+
+    esp_cam_sensor_xclk_handle_t xclk = NULL;
+    ESP_RETURN_ON_ERROR(
+        esp_cam_sensor_xclk_allocate(ESP_CAM_SENSOR_XCLK_ESP_CLOCK_ROUTER, &xclk),
+        TAG, "xclk alloc");
+    esp_cam_sensor_xclk_config_t xclk_cfg = {
+        .esp_clock_router_cfg = {
+            .xclk_pin = CAM_MCLK,
+            .xclk_freq_hz = CAM_XCLK_HZ,
+        },
+    };
+    esp_err_t err = esp_cam_sensor_xclk_start(xclk, &xclk_cfg);
+    if (err != ESP_OK) {
+        esp_cam_sensor_xclk_free(xclk);
+        ESP_LOGE(TAG, "xclk start failed");
+        return err;
+    }
+    s_xclk = xclk;
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(CAM_PWDN, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(CAM_RST, 1);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    return ESP_OK;
+}
+
+static void cam_task(void *arg)
+{
+    /* 14. 每秒用「新收到的帧数 / 经过的秒数」得到实际帧率。帧数来自 DMA 完成回调，不是 receive。 */
+    uint32_t last_n = 0;
+    int64_t t0 = esp_timer_get_time();
+
+    (void)arg;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        uint32_t now_n = s_frame_n;
+        int64_t t1 = esp_timer_get_time();
+        float dt_s = (float)(t1 - t0) / 1000000.0f;
+        float fps = (dt_s > 0.0f) ? (float)(now_n - last_n) / dt_s : 0.0f;
+        ESP_LOGI(TAG, "fps=%.1f frames=%lu csi_err=%lu", fps, (unsigned long)now_n, (unsigned long)s_csi_err_n);
+        last_n = now_n;
+        t0 = t1;
+    }
+}
+
+static void sync_span(uint8_t *base, size_t off, size_t len)
+{
+    const size_t line = 64;
+    /* 一次失效太长会关掉中断，SPI 和 USB 的中断接不上。 */
+    const size_t chunk = 4096;
+    size_t start;
+    size_t end;
+    size_t pos;
+
+    if (!base || len == 0 || off >= s_fb_size) {
+        return;
+    }
+    if (off + len > s_fb_size) {
+        len = s_fb_size - off;
+    }
+    start = off & ~(line - 1);
+    end = (off + len + line - 1) & ~(line - 1);
+    if (end > s_fb_size) {
+        end = s_fb_size;
+    }
+    for (pos = start; pos < end; pos += chunk) {
+        size_t n = end - pos;
+        if (n > chunk) {
+            n = chunk;
+        }
+        esp_cache_msync(base + pos, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+    }
 }
 
 /* Public -------------------------------------------------------------------- */
@@ -242,7 +344,7 @@ esp_err_t cam_set_exposure_us(uint32_t us)
     if (!s_cam) {
         return ESP_ERR_INVALID_STATE;
     }
-    max_us = cam_max_exp_us();
+    max_us = CAM_EXP_MAX_US;
     if (us < 1) {
         us = 1;
     }
@@ -286,40 +388,6 @@ uint32_t cam_get_exposure_us(void)
     return s_exp_us;
 }
 
-uint32_t cam_get_frame_us(void)
-{
-    return cam_frame_us();
-}
-
-uint32_t cam_get_max_exp_us(void)
-{
-    return cam_max_exp_us();
-}
-
-esp_err_t cam_set_duty(int percent)
-{
-    uint32_t us;
-    esp_err_t err;
-
-    if (percent < 1) {
-        percent = 1;
-    }
-    if (percent > 100) {
-        percent = 100;
-    }
-    us = (uint32_t)((uint64_t)cam_frame_us() * (uint32_t)percent / 100u);
-    err = cam_set_exposure_us(us);
-    if (err == ESP_OK) {
-        s_duty = percent;
-    }
-    return err;
-}
-
-int cam_get_duty(void)
-{
-    return s_duty;
-}
-
 esp_err_t cam_set_gain_x10(int x10)
 {
     int gain_x16;
@@ -351,46 +419,6 @@ esp_err_t cam_set_gain_x10(int x10)
 int cam_get_gain_x10(void)
 {
     return s_gain_x10;
-}
-
-/* PWDN 先拉低按住掉电，再从 GPIO21 送出 24 MHz，然后拉高工作、放开复位。驱动里的 XCLK 宏是空的，不会自己出时钟。 */
-static esp_err_t cam_hw_start(void)
-{
-    gpio_config_t conf = {
-        .pin_bit_mask = (1ULL << CAM_PWDN) | (1ULL << CAM_RST),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&conf), TAG, "gpio");
-    gpio_set_level(CAM_PWDN, 0);
-    gpio_set_level(CAM_RST, 0);
-
-    esp_cam_sensor_xclk_handle_t xclk = NULL;
-    ESP_RETURN_ON_ERROR(
-        esp_cam_sensor_xclk_allocate(ESP_CAM_SENSOR_XCLK_ESP_CLOCK_ROUTER, &xclk),
-        TAG, "xclk alloc");
-    esp_cam_sensor_xclk_config_t xclk_cfg = {
-        .esp_clock_router_cfg = {
-            .xclk_pin = CAM_MCLK,
-            .xclk_freq_hz = CAM_XCLK_HZ,
-        },
-    };
-    esp_err_t err = esp_cam_sensor_xclk_start(xclk, &xclk_cfg);
-    if (err != ESP_OK) {
-        esp_cam_sensor_xclk_free(xclk);
-        ESP_LOGE(TAG, "xclk start failed");
-        return err;
-    }
-    s_xclk = xclk;
-
-    vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(CAM_PWDN, 1);
-    vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(CAM_RST, 1);
-    vTaskDelay(pdMS_TO_TICKS(20));
-    return ESP_OK;
 }
 
 esp_err_t cam_init(void)
@@ -550,69 +578,11 @@ esp_err_t cam_init(void)
              ((unsigned)rd_reg(0x380e) << 8) | rd_reg(0x380f),
              rd_reg(0x3503),
              ((unsigned)rd_reg(0x3500) << 16) | ((unsigned)rd_reg(0x3501) << 8) | rd_reg(0x3502),
-             cam_get_duty(), (unsigned long)cam_get_exposure_us(),
+             s_duty, (unsigned long)cam_get_exposure_us(),
              ((unsigned)rd_reg(0x350a) << 8) | rd_reg(0x350b));
     ESP_LOGI(TAG, "stream on, frame %lu us, table fps=%d, %u bytes/frame, lane %u Mbps",
-             (unsigned long)cam_get_frame_us(), fmt->fps, (unsigned)s_fb_size, lane_mbps);
+             (unsigned long)cam_frame_us(), fmt->fps, (unsigned)s_fb_size, lane_mbps);
     return ESP_OK;
-}
-
-static void cam_task(void *arg)
-{
-    /* 14. 每秒用「新收到的帧数 / 经过的秒数」得到实际帧率。帧数来自 DMA 完成回调，不是 receive。 */
-    uint32_t last_n = 0;
-    int64_t t0 = esp_timer_get_time();
-
-    (void)arg;
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        uint32_t now_n = s_frame_n;
-        int64_t t1 = esp_timer_get_time();
-        float dt_s = (float)(t1 - t0) / 1000000.0f;
-        float fps = (dt_s > 0.0f) ? (float)(now_n - last_n) / dt_s : 0.0f;
-        ESP_LOGI(TAG, "fps=%.1f frames=%lu csi_err=%lu", fps, (unsigned long)now_n, (unsigned long)s_csi_err_n);
-        last_n = now_n;
-        t0 = t1;
-    }
-}
-
-void cam_stat(uint32_t *frame_n, uint32_t *csi_err_n)
-{
-    if (frame_n) {
-        *frame_n = s_frame_n;
-    }
-    if (csi_err_n) {
-        *csi_err_n = s_csi_err_n;
-    }
-}
-
-static void sync_span(uint8_t *base, size_t off, size_t len)
-{
-    const size_t line = 64;
-    /* 一次失效太长会关掉中断，SPI 和 USB 的中断接不上。 */
-    const size_t chunk = 4096;
-    size_t start;
-    size_t end;
-    size_t pos;
-
-    if (!base || len == 0 || off >= s_fb_size) {
-        return;
-    }
-    if (off + len > s_fb_size) {
-        len = s_fb_size - off;
-    }
-    start = off & ~(line - 1);
-    end = (off + len + line - 1) & ~(line - 1);
-    if (end > s_fb_size) {
-        end = s_fb_size;
-    }
-    for (pos = start; pos < end; pos += chunk) {
-        size_t n = end - pos;
-        if (n > chunk) {
-            n = chunk;
-        }
-        esp_cache_msync(base + pos, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-    }
 }
 
 bool cam_hold_raw10(const void **ptr, size_t *len, uint32_t *frame_n)
@@ -635,7 +605,6 @@ bool cam_hold_raw10(const void **ptr, size_t *len, uint32_t *frame_n)
     if (!src) {
         return false;
     }
-    sync_span(src, 0, s_fb_size);
     *ptr = src;
     if (len) {
         *len = s_fb_size;
@@ -650,42 +619,6 @@ void cam_unhold_raw10(void)
 {
     portENTER_CRITICAL(&s_fb_mux);
     s_hold = NULL;
-    portEXIT_CRITICAL(&s_fb_mux);
-}
-
-bool cam_view_lock(const void **ptr, size_t *len, size_t sync_off, size_t sync_len, bool *release)
-{
-    uint8_t *src = NULL;
-    bool own = false;
-
-    if (!ptr || !release) {
-        return false;
-    }
-    portENTER_CRITICAL(&s_fb_mux);
-    if (s_done && s_hold == s_done) {
-        src = s_done;
-    } else if (s_done && !s_view) {
-        s_view = s_done;
-        src = s_done;
-        own = true;
-    }
-    portEXIT_CRITICAL(&s_fb_mux);
-    if (!src) {
-        return false;
-    }
-    sync_span(src, sync_off, sync_len);
-    *ptr = src;
-    if (len) {
-        *len = s_fb_size;
-    }
-    *release = own;
-    return true;
-}
-
-void cam_view_release(void)
-{
-    portENTER_CRITICAL(&s_fb_mux);
-    s_view = NULL;
     portEXIT_CRITICAL(&s_fb_mux);
 }
 

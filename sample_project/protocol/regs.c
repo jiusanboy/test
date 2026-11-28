@@ -11,7 +11,7 @@
 
 #include "camera.h"
 #include "led.h"
-#include "pc_host.h"
+#include "pc_host_bulk.h"
 #include "storage.h"
 #include "thermo.h"
 
@@ -76,12 +76,12 @@ static esp_err_t set_led(uint32_t value)
 
 static uint32_t get_preview(void)
 {
-    return pc_host_bulk_preview_on() ? 1u : 0u;
+    return pc_host_bulk_is_on() ? 1u : 0u;
 }
 
 static esp_err_t set_preview(uint32_t value)
 {
-    pc_host_bulk_set_preview(value != 0u);
+    pc_host_bulk_sw(value != 0u);
     return ESP_OK;
 }
 
@@ -94,68 +94,20 @@ static uint32_t get_temp(void)
     return (uint32_t)(int32_t)temp;
 }
 
-static uint32_t get_frame_us(void)
-{
-    return cam_get_frame_us();
-}
-
-static uint32_t get_frames(void)
-{
-    uint32_t frames = 0;
-
-    cam_stat(&frames, NULL);
-    return frames;
-}
-
-static uint32_t get_csi_err(void)
-{
-    uint32_t csi_err = 0;
-
-    cam_stat(NULL, &csi_err);
-    return csi_err;
-}
-
-static uint32_t get_usb_sent(void)
-{
-    uint32_t sent = 0;
-
-    pc_host_bulk_stat(&sent, NULL);
-    return sent;
-}
-
-static uint32_t get_usb_skip(void)
-{
-    uint32_t skip = 0;
-
-    pc_host_bulk_stat(NULL, &skip);
-    return skip;
-}
-
 static bool value_in_range(const reg_entry_t *entry, uint32_t value)
 {
-    /* 曝光上限随摄像头能力走,表里 max 填 0 的项取运行期值。 */
-    uint32_t max = (entry->max != 0u) ? entry->max : cam_get_max_exp_us();
-
-    return value >= entry->min && value <= max;
+    return value >= entry->min && value <= entry->max;
 }
 
-/* Variables ----------------------------------------------------------------- */
-
-/* 地址、读写属性、范围、后端。 */
+/* 表引用上面这些静态函数,只能排在 Private 末尾(同各 screen 的 s_page)。 */
 static const reg_entry_t s_regs[] = {
-    {REG_EXPOSURE_US, true, 1u, 0u, get_exposure, set_exposure},
+    {REG_EXPOSURE_US, true, 1u, CAM_EXP_MAX_US, get_exposure, set_exposure},
     {REG_GAIN_X10, true, STORAGE_GAIN_X10_MIN, STORAGE_GAIN_X10_MAX, get_gain, set_gain},
     {REG_LED_PERCENT, true, 0u, STORAGE_LED_PERCENT_MAX, get_led, set_led},
     {REG_PREVIEW_ON, true, 0u, 1u, get_preview, set_preview},
     {REG_TEMP_C_X100, false, 0u, 0u, get_temp, NULL},
-    {REG_FRAME_US, false, 0u, 0u, get_frame_us, NULL},
-    {REG_FRAMES, false, 0u, 0u, get_frames, NULL},
-    {REG_CSI_ERR, false, 0u, 0u, get_csi_err, NULL},
-    {REG_USB_SENT, false, 0u, 0u, get_usb_sent, NULL},
-    {REG_USB_SKIP, false, 0u, 0u, get_usb_skip, NULL},
 };
 
-/* find_reg 要用上面的表,只能放在这里(归 Private 语义,位置在 Variables 区)。 */
 static const reg_entry_t *find_reg(uint16_t addr)
 {
     for (size_t i = 0; i < sizeof(s_regs) / sizeof(s_regs[0]); i++) {
