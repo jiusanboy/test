@@ -1,16 +1,35 @@
-# This file was generated using idf.py save-defconfig or menuconfig [D] key. It can be edited manually.
-# Espressif IoT Development Framework (ESP-IDF) 6.1.0 Project Minimal Configuration
+# Shared project defaults for ESP-IDF v6.1 (esp32p4).
+# Fresh clones generate sdkconfig from this file; keep code-required options here.
 #
-# default:
+# Target / memory
 CONFIG_IDF_TARGET="esp32p4"
-CONFIG_PARTITION_TABLE_OFFSET=0x10000
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_ESP_SYSTEM_USE_FRAME_POINTER=y
 CONFIG_ESP_INT_WDT_TIMEOUT_MS=1000
 CONFIG_FREERTOS_HZ=1000
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+# Flash / partitions (app ~1.5 MB)
+CONFIG_PARTITION_TABLE_OFFSET=0x10000
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Camera OV5645 MIPI 2592x1944 @ 15 fps
 CONFIG_CAMERA_OV5645=y
 CONFIG_CAMERA_OV5645_MIPI_YUV422_1280X960_30FPS=n
 CONFIG_CAMERA_OV5645_MIPI_YUV422_2592X1944_15FPS=y
 CONFIG_CAM_CTRL_SPI_ENABLE=n
+
+# LVGL fonts used by measure_screen (14 is default; 28/48 must be enabled)
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+
+# LVGL translation API (ui_text / lv_label_set_translation_tag)
+CONFIG_LV_USE_TRANSLATION=y
+
+# Coffee UI (also defaults in ui/Kconfig.projbuild; listed so clones stay explicit)
+CONFIG_UI_DRAW_BUF_LINES=40
+CONFIG_UI_DOUBLE_BUFFER=y
+CONFIG_UI_SWAP_BYTES=y
