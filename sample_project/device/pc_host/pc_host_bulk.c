@@ -93,10 +93,25 @@ static size_t usb_send(const void *data, size_t len)
         }
         cache_clean((void *)(src + off), n);
         if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), n)) {
-            return off;
+            /* 上一笔 DMA 还没结束就返回，调用方会放开帧缓冲再塞下一帧头，主机就错位。 */
+            if (!usbd_edpt_busy(0, RAW_EP_IN)) {
+                return off;
+            }
+            if (xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(2000)) != pdTRUE) {
+                return off;
+            }
+            if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), n)) {
+                return off;
+            }
         }
         if (xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(500)) != pdTRUE) {
-            return off;
+            /* 500 ms 只是快路径。端点仍忙就继续等这笔发完，不要中途换帧。 */
+            if (!usbd_edpt_busy(0, RAW_EP_IN)) {
+                return off;
+            }
+            if (xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(2500)) != pdTRUE) {
+                return off;
+            }
         }
         off += n;
     }

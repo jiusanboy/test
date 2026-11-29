@@ -54,6 +54,7 @@ class _WinReader:
         self.pipe = 0
         self.mps = 512
         self._buf = None
+        self._pending = bytearray()
 
     def open(self) -> bool:
         if sys.platform != "win32":
@@ -303,6 +304,7 @@ class _WinReader:
         return True
 
     def close(self) -> None:
+        self._pending = bytearray()
         if self.iface and self.pipe:
             try:
                 self._winusb.WinUsb_AbortPipe(self.iface, self.pipe)
@@ -385,6 +387,11 @@ class _WinReader:
 
         if nbytes <= 0:
             return 0
+        if self._pending:
+            n = min(len(self._pending), nbytes)
+            dst[offset : offset + n] = self._pending[:n]
+            del self._pending[:n]
+            return n
         while True:
             ask = (nbytes + self.mps - 1) // self.mps * self.mps
             if ask > self.max_xfer:
@@ -427,11 +434,14 @@ class _WinReader:
             n = int(got.value)
             if n <= 0:
                 return 0
-            if n > nbytes:
-                n = nbytes
-            view = (ctypes.c_ubyte * n).from_buffer(dst, offset)
-            ctypes.memmove(view, self._buf, n)
-            return n
+            take = n if n <= nbytes else nbytes
+            view = (ctypes.c_ubyte * take).from_buffer(dst, offset)
+            ctypes.memmove(view, self._buf, take)
+            if n > take:
+                self._pending += ctypes.string_at(
+                    ctypes.addressof(self._buf) + take, n - take,
+                )
+            return take
 
 
 class RawBulk:
@@ -622,15 +632,26 @@ class RawBulk:
         """Scan Bulk stream for next RAW10 magic (up to one frame of junk)."""
         window = bytearray()
         scanned = 0
+        chunk_len = self._win.mps if self._win is not None else 512
+        chunk_buf = bytearray(chunk_len)
         while not self._stop and scanned < FRAME_BYTES + HDR_LEN:
-            try:
-                chunk = self.ep.read(512, timeout=500)
-            except usb.core.USBTimeoutError:
-                return False
-            except Exception:
-                return False
-            if not chunk:
-                continue
+            if self._win is not None:
+                try:
+                    got = self._win.read_into(chunk_buf, 0, chunk_len)
+                except Exception:
+                    return False
+                if got is None or got <= 0:
+                    return False
+                chunk = chunk_buf[:got]
+            else:
+                try:
+                    chunk = self.ep.read(512, timeout=500)
+                except usb.core.USBTimeoutError:
+                    return False
+                except Exception:
+                    return False
+                if not chunk:
+                    continue
             window.extend(chunk)
             scanned += len(chunk)
             idx = bytes(window).find(b"RAW10")
