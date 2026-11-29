@@ -45,11 +45,9 @@ extern "C" {
 #endif
 
 /* P4 高速口默认是从机模式：CPU 在中断里逐个 512 字节包填 FIFO，实测大约 7 MB/s。
- * 打开 DMA 后由控制器按 16 KB 从内存取数。 */
+ * 打开 DMA 后由控制器从内存取数。原装 dwc2 把突发写死成 INCR4，这里只给日志用。 */
 #define CFG_TUD_DWC2_DMA_ENABLE   1
-/* GAHBCFG.HBSTLEN：2=INCR4（16 字节），3=INCR8（32 字节），4=INCR16（64 字节）。
- * 图像 DMA 用 INCR16。复位时写入，运行中不能改。 */
-#define CFG_TUD_DWC2_HBSTLEN      4
+#define CFG_TUD_DWC2_HBSTLEN      2
 
 #ifndef CFG_TUD_ENDPOINT0_SIZE
 #define CFG_TUD_ENDPOINT0_SIZE    64

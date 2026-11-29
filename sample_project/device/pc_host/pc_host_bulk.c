@@ -20,8 +20,10 @@
 #define RAW_STREAM_INTERVAL_US  153846u
 #define RAW_HDR_MAGIC   "RAW10"
 #define RAW_EP_IN       0x83
-/* DIEPTSIZ 最多 1023 个包、524287 字节。1023×512 是按包对齐的最大一笔。 */
-#define RAW_USB_CHUNK   (1023u * 512u)
+/* 原装 TinyUSB 的 usbd_edpt_xfer() 长度是 uint16，最大 65535。
+ * 中间每一笔必须是 512 的整数倍，否则短包会让 WinUSB 提前结束这一帧。
+ * 127×512 = 65024。最后一笔可以不满，用来结束整帧。 */
+#define RAW_USB_CHUNK   (127u * 512u)
 
 /* Types --------------------------------------------------------------------- */
 
@@ -92,7 +94,7 @@ static size_t usb_send(const void *data, size_t len)
             return off;
         }
         cache_clean((void *)(src + off), n);
-        if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), n)) {
+        if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), (uint16_t)n)) {
             /* 上一笔 DMA 还没结束就返回，调用方会放开帧缓冲再塞下一帧头，主机就错位。 */
             if (!usbd_edpt_busy(0, RAW_EP_IN)) {
                 return off;
@@ -100,7 +102,7 @@ static size_t usb_send(const void *data, size_t len)
             if (xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(2000)) != pdTRUE) {
                 return off;
             }
-            if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), n)) {
+            if (!usbd_edpt_xfer(0, RAW_EP_IN, (uint8_t *)(src + off), (uint16_t)n)) {
                 return off;
             }
         }
