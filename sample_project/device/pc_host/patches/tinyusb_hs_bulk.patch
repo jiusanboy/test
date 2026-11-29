@@ -1,0 +1,140 @@
+diff --git a/src/device/dcd.h b/src/device/dcd.h
+index 400f62b..7976b3e 100644
+--- a/src/device/dcd.h
++++ b/src/device/dcd.h
+@@ -158,7 +158,7 @@ bool dcd_edpt_open            (uint8_t rhport, tusb_desc_endpoint_t const * desc
+ void dcd_edpt_close_all       (uint8_t rhport);
+ 
+ // Submit a transfer, When complete dcd_event_xfer_complete() is invoked to notify the stack
+-bool dcd_edpt_xfer            (uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t total_bytes);
++bool dcd_edpt_xfer            (uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint32_t total_bytes);
+ 
+ // Submit an transfer using fifo, When complete dcd_event_xfer_complete() is invoked to notify the stack
+ // This API is optional, may be useful for register-based for transferring data.
+diff --git a/src/device/usbd.c b/src/device/usbd.c
+index 339ccf4..d385955 100644
+--- a/src/device/usbd.c
++++ b/src/device/usbd.c
+@@ -1410,7 +1410,7 @@ bool usbd_edpt_release(uint8_t rhport, uint8_t ep_addr) {
+   return tu_edpt_release(ep_state, _usbd_mutex);
+ }
+ 
+-bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes) {
++bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint32_t total_bytes) {
+   rhport = _usbd_rhport;
+ 
+   uint8_t const epnum = tu_edpt_number(ep_addr);
+diff --git a/src/device/usbd_pvt.h b/src/device/usbd_pvt.h
+index a688cf4..3df6e68 100644
+--- a/src/device/usbd_pvt.h
++++ b/src/device/usbd_pvt.h
+@@ -84,7 +84,7 @@ bool usbd_edpt_open(uint8_t rhport, tusb_desc_endpoint_t const * desc_ep);
+ void usbd_edpt_close(uint8_t rhport, uint8_t ep_addr);
+ 
+ // Submit a usb transfer
+-bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint16_t total_bytes);
++bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t * buffer, uint32_t total_bytes);
+ 
+ // Submit a usb ISO transfer by use of a FIFO (ring buffer) - all bytes in FIFO get transmitted
+ bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t * ff, uint16_t total_bytes);
+diff --git a/src/portable/synopsys/dwc2/dcd_dwc2.c b/src/portable/synopsys/dwc2/dcd_dwc2.c
+index e9fb847..8d953af 100644
+--- a/src/portable/synopsys/dwc2/dcd_dwc2.c
++++ b/src/portable/synopsys/dwc2/dcd_dwc2.c
+@@ -48,7 +48,7 @@
+ typedef struct {
+   uint8_t* buffer;
+   tu_fifo_t* ff;
+-  uint16_t total_len;
++  uint32_t total_len;
+   uint16_t max_size;
+   uint8_t interval;
+   uint8_t iso_retry; // ISO retry counter
+@@ -210,6 +210,16 @@ static bool dfifo_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t packet_size) {
+       fifo_size *= 2;
+     }
+ 
++    /* RAW10 bulk IN is EP3. Keep two max-packets so DMA can refill while one
++     * packet is on the wire. Leave 64 words above the RX FIFO; taking every
++     * free word stopped enumeration. */
++    if (epnum == 3 && packet_size >= 512) {
++      uint16_t two = (uint16_t)((packet_size / 4u) * 2u);
++      if (_dcd_data.dfifo_top > dwc2->grxfsiz + two + 64u) {
++        fifo_size = two;
++      }
++    }
++
+     // Check if free space is available
+     TU_ASSERT(_dcd_data.dfifo_top >= fifo_size + dwc2->grxfsiz);
+     _dcd_data.dfifo_top -= fifo_size;
+@@ -337,13 +347,13 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
+   xfer_ctl_t* const xfer = XFER_CTL_BASE(epnum, dir);
+   dwc2_dep_t* dep = &dwc2->ep[dir == TUSB_DIR_IN ? 0 : 1][epnum];
+ 
+-  uint16_t num_packets;
+-  uint16_t total_bytes;
++  uint32_t num_packets;
++  uint32_t total_bytes;
+ 
+   // EP0 is limited to one packet per xfer
+   if (epnum == 0) {
+     total_bytes = tu_min16(_dcd_data.ep0_pending[dir], xfer->max_size);
+-    _dcd_data.ep0_pending[dir] -= total_bytes;
++    _dcd_data.ep0_pending[dir] -= (uint16_t)total_bytes;
+     num_packets = 1;
+   } else {
+     total_bytes = xfer->total_len;
+@@ -353,6 +363,16 @@ static void edpt_schedule_packets(uint8_t rhport, const uint8_t epnum, const uin
+     }
+   }
+ 
++  /* DIEPTSIZ.PKTCNT is 10 bits and XFRSIZ is 19 bits. */
++  uint32_t max_bytes = 1023u * (uint32_t)xfer->max_size;
++  if (max_bytes > 524287u) {
++    max_bytes = 524287u - (524287u % xfer->max_size);
++  }
++  if (total_bytes > max_bytes) {
++    total_bytes = max_bytes;
++    xfer->total_len = total_bytes;
++  }
++
+   // transfer size: A full OUT transfer (multiple packets, possibly) triggers XFRC.
+   dwc2_ep_tsize_t deptsiz = {.value = 0};
+   deptsiz.xfer_size = total_bytes;
+@@ -584,7 +604,7 @@ bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpo
+   return true;
+ }
+ 
+-bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t total_bytes) {
++bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint32_t total_bytes) {
+   uint8_t const epnum = tu_edpt_number(ep_addr);
+   uint8_t const dir = tu_edpt_dir(ep_addr);
+   xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, dir);
+@@ -602,7 +622,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t to
+ 
+     // EP0 can only handle one packet
+     if (epnum == 0) {
+-      _dcd_data.ep0_pending[dir] = total_bytes;
++      _dcd_data.ep0_pending[dir] = (uint16_t)total_bytes;
+     }
+ 
+     // Schedule packets to be sent within interrupt
+diff --git a/src/portable/synopsys/dwc2/dwc2_common.c b/src/portable/synopsys/dwc2/dwc2_common.c
+index 5ff18ab..7cc3530 100644
+--- a/src/portable/synopsys/dwc2/dwc2_common.c
++++ b/src/portable/synopsys/dwc2/dwc2_common.c
+@@ -253,7 +253,13 @@ bool dwc2_core_init(uint8_t rhport, bool is_highspeed, bool is_dma) {
+ 
+   if (is_dma) {
+     // DMA seems to be only settable after a core reset, and not possible to switch on-the-fly
+-    dwc2->gahbcfg |= GAHBCFG_DMAEN | GAHBCFG_HBSTLEN_2;
++#if CFG_TUD_DWC2_HBSTLEN == 4
++    dwc2->gahbcfg |= GAHBCFG_DMAEN | GAHBCFG_HBSTLEN_4; /* INCR16 */
++#elif CFG_TUD_DWC2_HBSTLEN == 3
++    dwc2->gahbcfg |= GAHBCFG_DMAEN | GAHBCFG_HBSTLEN_3; /* INCR8 */
++#else
++    dwc2->gahbcfg |= GAHBCFG_DMAEN | GAHBCFG_HBSTLEN_2; /* INCR4 */
++#endif
+   } else {
+     dwc2->gintmsk |= GINTSTS_RXFLVL;
+   }
